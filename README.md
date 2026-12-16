@@ -149,3 +149,5 @@ repeat that request. Never bulk replay a backup after partial processing.
 
 ## Revision History
 2021-08-12 Initial Version
+
+2026-12-16 Fixed BusyBox locking. Spam and ham reports now stay queued until Rspamd confirms every step.
