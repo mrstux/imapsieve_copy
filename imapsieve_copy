@@ -1,32 +1,30 @@
 #!/usr/bin/env bash
-
-# modified by Stuart Espey for Mailcow usage
-
+# Modified by Stuart Espey for Mailcow usage
 # Original Author: Zhang Huangbin <zhb@iredmail.org>
-# Purpose: Read full email message from stdin, and save to a local file.
+# Usage: imapsieve_copy <email> <spam|ham>
+set -eu
+umask 077
 
-# Usage: bash imapsieve_copy <email> <spam|ham> <output_base_dir>
+case ${2-} in
+    spam|ham) kind=$2 ;;
+    *) exit 2 ;;
+esac
 
-USER="$1"
-MSG_TYPE="$2"
+spool=/var/vmail/imapsieve_copy
+dir="$spool/$kind"
+mkdir -p "$dir"
+if (( EUID == 0 )); then
+    chown vmail:vmail "$spool" "$dir"
+fi
 
-OUTPUT_BASE_DIR="/var/vmail/imapsieve_copy"
-OUTPUT_DIR="${OUTPUT_BASE_DIR}/${MSG_TYPE}"
-FILE="${OUTPUT_DIR}/${USER}-$(date +%Y%m%d%H%M%S)-${RANDOM}${RANDOM}.eml"
-
-OWNER="vmail"
-GROUP="vmail"
-
-for dir in "${OUTPUT_BASE_DIR}" "${OUTPUT_DIR}"; do
-    if [[ ! -d ${dir} ]]; then
-        mkdir -p ${dir}
-        chown ${OWNER}:${GROUP} ${dir}
-        chmod 0700 ${dir}
-    fi
-done
-
-cat > ${FILE} < /dev/stdin
-
-# Logging
-LOG='logger -p mail.info -t dovecot imapsieve_copy: '
-[[ $? == 0 ]] && ${LOG} "Copied one ${MSG_TYPE} email reported by ${USER}: ${FILE}"
+# Publish only after EOF and a successful write. A failed or interrupted
+# copy stays hidden for inspection and can never be picked up as a message.
+tmp=$(mktemp "$dir/.copy.XXXXXXXXXXXX")
+cat > "$tmp"
+test -s "$tmp"
+if (( EUID == 0 )); then
+    chown vmail:vmail "$tmp"
+fi
+ln "$tmp" "$dir/${tmp##*.}.eml"
+rm "$tmp"
+logger -p mail.info -t dovecot "imapsieve_copy: queued one $kind email" || :
