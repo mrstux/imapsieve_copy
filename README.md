@@ -10,20 +10,25 @@ re-copied which results in possible infinite mail duplications, and a poor user
 experience.
 
 The imapsieve_copy tool copies these emails to a separate directory in your 
-vmail spool for later processing by the scan_reported_mail.sh script
+vmail spool for later processing by the scan_reported_mails.sh script
 
-The imapsieve_copy is inserted into the sieve processing by modififying the 
+The imapsieve_copy is inserted into the sieve processing by modifying the
 normal report-spam and report-ham sieves. 
 
-The scan_reported_mails.sh then calls the normal rspamd-pipe-ham and 
-rspamd-pipe-spam tools, respectively, when run. The script is a bash-singleton, 
-ie if a second invocation is made when the first is still in process, then it will immediately 
-exit so as to not conflict with the first.
+The Sieve hooks only copy. The scheduled worker uses BusyBox `flock -xn`
+to exclude overlapping runs. It sends the same three requests as Mailcow's
+`rspamd-pipe-*` scripts directly to the Rspamd controller socket because
+the scripts exit zero even if individual requests fail.
 
-When scan_reported_mails.sh is run it will move all currently reported mails 
-into its processing directory, process them, and then cleanup. The next time it 
-is run, by default every minute, then it will process all new messages which 
-have been reported in the meantime.
+| Report | Remove opposite fuzzy flag | Bayes | Add fuzzy flag |
+| --- | --- | --- | --- |
+| Spam | 13 | `/learnspam` | 11 |
+| Ham | 11 | `/learnham` | 13 |
+
+This targets Mailcow 2026-11b with Dovecot image `2.3.21.1-5` and Rspamd
+image `4.2.3-2`. It uses Bash, BusyBox, Python 3 and curl in Dovecot.
+The worker runs as `vmail`, which needs access to the spool and controller
+socket. Keep Mailcow's `COMPOSE_PROJECT_NAME` environment variable.
 
 This version of imapsieve_copy was developed by [Stuart Espey](mailto:stux+imapsieve_copy%20at%20mactrix.com), 
 based on the original version by [Zhang Huangbin](zhb%20at%20iredmail.org),
@@ -100,31 +105,47 @@ to the `imapsieve_mailbox1_causes` property, as this should catch Outlook moves.
  # END
 ```
 
-## Testing
+## Testing and upgrades
 
-If you want, you can execute the scan_reported_mails.sh anyway you want, 
-including manually while testing.
+Run `tests/run.sh` from a Docker host. It starts a disposable Dovecot
+container without networking and uses synthetic messages, tmpfs and a
+mock Unix socket. No Mailcow volumes or running services are needed.
 
-I found it useful to modify scan_reported_mails.sh to utilize different spam/ham 
-incoming directories, and to use `cp -at` instead of `mv -t` while testing, as 
-this prevented removal of incoming spam/ham.
+Before an upgrade, pause scheduling, wait for active workers and copies
+to finish, and privately back up the entire spool and installed scripts.
+Replace both scripts together. Recreate Dovecot to refresh single-file
+bind mounts and verify the mounted hashes. Before resuming scheduling,
+`/usr/lib/dovecot/scan_reported_mails.sh --limit 5` inside Dovecot attempts
+**real mail** across both classes, including retries. Inspect the result
+before allowing an unbounded run. A failed sample counts against the limit.
+Do not run the old worker on the new spool. It recursively removes work
+directories, including incomplete samples.
 
-## Logs
+## Queue and acknowledgements
 
-scan_reported_mails.sh outputs basic information to the ofelia log, and more 
-detailed information including rspamd status to the dovecot log. 
+The copier writes a private hidden file under
+`/var/vmail/imapsieve_copy/{spam,ham}` and publishes a random `.eml` name
+only after a successful, nonempty copy. Interrupted copies can leave hidden
+`.copy.*` files for private inspection. They are never submitted.
 
-imapsieve_copy logs to the dovecot log when an email is copied.
+The worker moves one file at a time on the same filesystem. Existing
+`processing/{spam,ham}/*.eml` files start at fuzzy deletion. Under each
+class, `bayes/` awaits Bayes and `fuzzyadd-accepted/` or
+`fuzzyadd-duplicate/` awaits fuzzy addition. The worker retries outstanding
+steps before new arrivals. Leave the directory structure intact.
 
-## Directories
+Only the expected HTTP 200 success bodies count, including nonempty hashes
+for fuzzy operations. A specific HTTP 208 already-learned reply for the
+requested Bayes class satisfies that step and is counted separately on
+completion. Unknown formats, timeouts and errors (including messages with
+no fuzzy content) retain the sample and return a nonzero worker status.
+Check retained samples privately before upgrading Rspamd or changing rules.
+A second worker also exits nonzero immediately on lock contention.
 
-By default imapsieve_copy creates an `imapsieve_copy` directory in the root of 
-your vmail spool with `ham` and `spam` subdirectories. 
-
-scan_reported_mails.sh creates a temporary `processing` directory in this `imapsieve_copy` directory, 
-with `spam` and `ham` subdirectories. 
-
-These directories are not on the `/tmp`  fs to prevent losing messages in the event of a restart.
+Counts on stdout and syslog reflect completed controller acknowledgements.
+These cannot guarantee backend persistence or exactly-once delivery. A
+crash or lost reply between acceptance and a local rename or unlink can
+repeat that request. Never bulk replay a backup after partial processing.
 
 ## Revision History
 2021-08-12 Initial Version
